@@ -75,14 +75,66 @@ jobs:
           printf 'CONFIG_GOLANG_EXTERNAL_BOOTSTRAP_ROOT="%s"\n' "$go_root" > "$RUNNER_TEMP/go.config"
           cat "$RUNNER_TEMP/go.config" >> .config
 
-          # Some cold feed packages have self-referential DEPENDS that make kconfig
-          # abort with "recursive dependency detected" (symbol X depends on X).
-          # None of them are selected in this custom build; drop their symlinks so
-          # the Kconfig tree is clean before defconfig parses it.
-          for p in gnunet uugamebooster yggdrasil yggdrasil-jumper \
-                   softethervpn batmand bmx7 olsrd uanytun kmod-vhost-net; do
-            find package/feeds -maxdepth 2 -name "$p" -type l -exec rm -f {} + 2>/dev/null || true
-          done
+          # ---- Kconfig recursive-dependency cleanup -------------------------
+          # "symbol PACKAGE_x depends on PACKAGE_x" has two common causes:
+          #   (a) one package name installed from several feeds -> duplicate
+          #       `config PACKAGE_x` symbols -> kconfig resolves it as a self-dep
+          #   (b) a package Makefile with DEPENDS:=+<self>
+          # Fix BOTH before defconfig parses the Kconfig tree. Needed packages
+          # (tailscale / sing-box / ...) are kept: we de-duplicate, not delete.
+          rank_of() {
+            case "$1" in
+              packages) echo 0 ;; luci) echo 1 ;; routing) echo 2 ;;
+              telephony) echo 3 ;; video) echo 4 ;; *) echo 9 ;;
+            esac
+          }
+          declare -A best_rank=() best_link=()
+          while IFS= read -r link; do
+            name="$(basename "$link")"
+            r="$(rank_of "$(basename "$(dirname "$link")")")"
+            if [ -z "${best_rank[$name]+x}" ] || [ "$r" -lt "${best_rank[$name]}" ]; then
+              if [ -n "${best_link[$name]+x}" ]; then
+                echo "kconfig-deps: drop ${best_link[$name]} (prefer $link)"
+                rm -f "${best_link[$name]}" || true
+              fi
+              best_rank[$name]="$r"
+              best_link[$name]="$link"
+            else
+              echo "kconfig-deps: drop duplicate $link (keep ${best_link[$name]})"
+              rm -f "$link" || true
+            fi
+          done < <(find package/feeds -mindepth 2 -maxdepth 2 -type l 2>/dev/null | sort)
+
+          python3 - <<'PY'
+          import os, re
+          dep_re = re.compile(r'^(\s*DEPENDS(?:\+=|:=)\s*)(.*)$', re.M)
+          n = 0
+          for dp, _, fs in os.walk('package/feeds'):
+              if 'Makefile' not in fs:
+                  continue
+              pkg = os.path.basename(dp.rstrip(os.sep))
+              if not pkg:
+                  continue
+              path = os.path.join(dp, 'Makefile')
+              try:
+                  with open(path, encoding='utf-8', errors='ignore') as fh:
+                      text = fh.read()
+              except OSError:
+                  continue
+              def strip_self(m):
+                  nd = re.sub(r'\+\s*' + re.escape(pkg) + r'(?=[\s+|]|$)', '', m.group(2))
+                  return m.group(1) + nd.strip()
+              new_text = dep_re.sub(strip_self, text)
+              if new_text != text:
+                  try:
+                      with open(path, 'w', encoding='utf-8') as fh:
+                          fh.write(new_text)
+                      n += 1
+                  except OSError:
+                      pass
+          print('kconfig-deps: patched %d self-DEPENDS Makefile(s)' % n)
+          PY
+          # ------------------------------------------------------------------
 
           # Unsigned build: disable signature check so unsigned packages are accepted.
           sed -i '/^CONFIG_SIGNED_PACKAGES=/d; /^# CONFIG_SIGNED_PACKAGES is not set/d' .config
@@ -93,9 +145,9 @@ jobs:
           # Ensure APK build stays enabled and single-board profile is selected.
           grep -Fxq 'CONFIG_USE_APK=y' .config || echo 'CONFIG_USE_APK=y' >> .config
 
-          # kconfig prints "recursive dependency detected" for a few unselected
-          # feed packages and returns non-zero even though it still writes a
-          # complete .config. Tolerate that and let the assertions below decide.
+          # Last-resort tolerance: kconfig can still print benign recursive-dep
+          # errors and exit non-zero while having written a complete .config.
+          # Assertions below are the real gate, not the exit code.
           make defconfig || echo "::warning::make defconfig returned non-zero; verifying .config below"
 
           # Verify the requested packages survived defconfig.
