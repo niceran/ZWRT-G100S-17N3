@@ -1,0 +1,34 @@
+#!/bin/sh
+# Custom defaults for G100S-17N3 / G100P-17N3 (ZX279133):
+#   1) PON identity (SN / PON MAC / LOID)
+#   2) Default LuCI theme -> Vantage
+# Runs after 99-zx279133-theme (which forces Design) so Vantage wins.
+# A persistent marker keeps user edits intact across configuration-preserving upgrades.
+board="$(board_name 2>/dev/null || tr -d '\n' </proc/device-tree/compatible 2>/dev/null)"
+case "$board" in
+	zte,g100s-17n3|zte,zxen-g100s-17n3|zte,g100p-17n3-256m) ;;
+	*) exit 0 ;;
+esac
+
+[ "$(uci -q get system.@system[0].g100s_custom_init)" = "1" ] && exit 0
+
+# --- PON identity -------------------------------------------------------
+uci -q get pon.main >/dev/null 2>&1 || uci -q set pon.main=pon
+uci -q set pon.main.serial_number='SKYWA03E3C52'
+uci -q set pon.main.macaddr='68:1a:a4:22:7d:bc'
+uci -q set pon.main.loid='5922090273829453'
+
+# --- Default theme: Vantage --------------------------------------------
+# Only switch when the current theme is still the board default or unset;
+# never override a theme the user explicitly chose.
+cur="$(uci -q get luci.main.mediaurlbase)"
+if [ -z "$cur" ] || [ "$cur" = "/luci-static/design" ] || \
+   [ "$cur" = "/luci-static/bootstrap" ]; then
+	uci -q set luci.main.mediaurlbase='/luci-static/vantage'
+fi
+
+uci -q set system.@system[0].g100s_custom_init='1'
+uci -q commit pon
+uci -q commit luci
+uci -q commit system
+exit 0
