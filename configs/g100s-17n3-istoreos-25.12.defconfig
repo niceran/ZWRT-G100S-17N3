@@ -567,3 +567,12 @@ CONFIG_PACKAGE_kmod-tcp-hybla=m
 CONFIG_PACKAGE_kmod-tcp-scalable=m
 CONFIG_PACKAGE_kmod-inet-diag=y
 CONFIG_KERNEL_INET_DIAG=y
+
+# === Custom build: plugins & themes ===
+# VPN / proxy
+CONFIG_PACKAGE_luci-app-passwall=y
+CONFIG_PACKAGE_tailscale=y
+CONFIG_PACKAGE_luci-app-tailscale-community=y
+# Themes (7Dollar + Vantage, default set to vantage at first boot)
+CONFIG_PACKAGE_luci-theme-7dollar=y
+CONFIG_PACKAGE_luci-theme-vantage=y
