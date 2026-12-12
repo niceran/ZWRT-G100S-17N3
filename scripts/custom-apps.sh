@@ -11,13 +11,25 @@ PKG_DIR="package/custom"
 mkdir -p "$PKG_DIR"
 
 clone() { # clone <url> <dir> [branch]
-	local url="$1" dir="$2" br="${3:-}"
-	[ -d "$dir" ] && { echo "skip existing $dir"; return 0; }
-	if [ -n "$br" ]; then
-		git clone --depth 1 -b "$br" "$url" "$dir"
-	else
-		git clone --depth 1 "$url" "$dir"
+	local url="$1" dir="$2" br="${3:-}" i
+	# mktemp -d creates an EMPTY dir: a mere -d test would wrongly "skip" it
+	# and git clone would never run. Only skip a non-empty checkout.
+	if [ -d "$dir" ] && [ -n "$(ls -A "$dir" 2>/dev/null)" ]; then
+		echo "skip existing non-empty $dir"
+		return 0
 	fi
+	rm -rf "$dir"
+	for i in 1 2 3; do
+		if [ -n "$br" ]; then
+			git clone --depth 1 -b "$br" "$url" "$dir" && return 0
+		else
+			git clone --depth 1 "$url" "$dir" && return 0
+		fi
+		echo "clone attempt $i failed for $url, retrying..." >&2
+		rm -rf "$dir"
+		sleep 2
+	done
+	return 1
 }
 
 # --- PassWall ---
