@@ -75,6 +75,15 @@ jobs:
           printf 'CONFIG_GOLANG_EXTERNAL_BOOTSTRAP_ROOT="%s"\n' "$go_root" > "$RUNNER_TEMP/go.config"
           cat "$RUNNER_TEMP/go.config" >> .config
 
+          # Some cold feed packages have self-referential DEPENDS that make kconfig
+          # abort with "recursive dependency detected" (symbol X depends on X).
+          # None of them are selected in this custom build; drop their symlinks so
+          # the Kconfig tree is clean before defconfig parses it.
+          for p in gnunet uugamebooster yggdrasil yggdrasil-jumper \
+                   softethervpn batmand bmx7 olsrd uanytun kmod-vhost-net; do
+            find package/feeds -maxdepth 2 -name "$p" -type l -exec rm -f {} + 2>/dev/null || true
+          done
+
           # Unsigned build: disable signature check so unsigned packages are accepted.
           sed -i '/^CONFIG_SIGNED_PACKAGES=/d; /^# CONFIG_SIGNED_PACKAGES is not set/d' .config
           echo '# CONFIG_SIGNED_PACKAGES is not set' >> .config
@@ -84,7 +93,10 @@ jobs:
           # Ensure APK build stays enabled and single-board profile is selected.
           grep -Fxq 'CONFIG_USE_APK=y' .config || echo 'CONFIG_USE_APK=y' >> .config
 
-          make defconfig
+          # kconfig prints "recursive dependency detected" for a few unselected
+          # feed packages and returns non-zero even though it still writes a
+          # complete .config. Tolerate that and let the assertions below decide.
+          make defconfig || echo "::warning::make defconfig returned non-zero; verifying .config below"
 
           # Verify the requested packages survived defconfig.
           for opt in PACKAGE_luci-app-passwall PACKAGE_tailscale \
