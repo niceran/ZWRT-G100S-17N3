@@ -1,0 +1,141 @@
+name: Build Custom G100S-17N3 (G100S only, unsigned)
+
+# Custom firmware build for ZTE G100S-17N3 (464M NAND) only:
+#   - plugins: passwall, tailscale
+#   - themes: 7dollar + vantage (default vantage)
+#   - PON identity: SN SKYWA03E3C52 / MAC 68:1a:a4:22:7d:bc / LOID 5922090273829453
+#   - LAN IP: 192.168.100.1 (board default)
+# Unsigned build: no APK signing key / no official fingerprint, artifacts go to Actions Artifacts only.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: g100s-custom-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install build dependencies
+        run: |
+          set -euo pipefail
+          sudo rm -rf /usr/share/dotnet /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/lib/android
+          sudo apt-get update
+          sudo apt-get install -y \
+            ack antlr3 asciidoc autoconf automake autopoint binutils bison build-essential \
+            bzip2 ccache clang cmake cpio curl device-tree-compiler file flex gawk gettext \
+            git gnutls-dev gperf haveged help2man intltool kmod libelf-dev libglib2.0-dev \
+            libgmp3-dev libltdl-dev libmpc-dev libmpfr-dev libncurses-dev libpython3-dev \
+            libreadline-dev libssl-dev libtool libyaml-dev libz-dev lld llvm mkisofs \
+            ninja-build openssl p7zip patch pkgconf python3 python3-pip python3-ply \
+            python3-docutils python3-pyelftools qemu-utils re2c rsync scons squashfs-tools \
+            subversion swig texinfo uglifyjs upx-ucl unzip wget xxd xz-utils zlib1g-dev zstd
+          sudo apt-get clean
+          df -h .
+          free -h
+
+      - name: Install Go bootstrap SDK
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.24.6'
+          cache: false
+
+      - name: Feeds update and install
+        run: |
+          set -euo pipefail
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+
+      - name: Pull custom plugins and themes
+        run: |
+          set -euo pipefail
+          chmod +x scripts/custom-apps.sh
+          ./scripts/custom-apps.sh
+
+      - name: Configure single-board unsigned build
+        run: |
+          set -euo pipefail
+          tools/g100s-17n3/prepare-cpufreq.sh
+          cp configs/g100s-17n3-istoreos-25.12.defconfig .config
+          go_root="$(go env GOROOT)"
+          printf 'CONFIG_GOLANG_EXTERNAL_BOOTSTRAP_ROOT="%s"\n' "$go_root" > "$RUNNER_TEMP/go.config"
+          cat "$RUNNER_TEMP/go.config" >> .config
+
+          # Unsigned build: disable signature check so unsigned packages are accepted.
+          sed -i '/^CONFIG_SIGNED_PACKAGES=/d; /^# CONFIG_SIGNED_PACKAGES is not set/d' .config
+          echo '# CONFIG_SIGNED_PACKAGES is not set' >> .config
+          sed -i '/^CONFIG_SIGNATURE_CHECK=/d; /^# CONFIG_SIGNATURE_CHECK is not set/d' .config
+          echo '# CONFIG_SIGNATURE_CHECK is not set' >> .config
+
+          # Ensure APK build stays enabled and single-board profile is selected.
+          grep -Fxq 'CONFIG_USE_APK=y' .config || echo 'CONFIG_USE_APK=y' >> .config
+
+          make defconfig
+
+          # Verify the requested packages survived defconfig.
+          for opt in PACKAGE_luci-app-passwall PACKAGE_tailscale \
+                     PACKAGE_luci-app-tailscale-community \
+                     PACKAGE_luci-theme-7dollar PACKAGE_luci-theme-vantage; do
+            grep -Fxq "CONFIG_$opt=y" .config || { echo "::error::Missing CONFIG_$opt"; exit 1; }
+          done
+          grep -Fxq '# CONFIG_SIGNED_PACKAGES is not set' .config
+          grep -Fxq 'CONFIG_TARGET_DEVICE_zte_zx279133_DEVICE_zte_g100s-17n3=y' .config
+          test "$(grep -c '^CONFIG_TARGET_DEVICE_zte_zx279133_DEVICE_.*=y$' .config)" -eq 1
+
+          make -j4 download
+
+      - name: Build firmware
+        run: |
+          set -euo pipefail
+          jobs=$(nproc); (( jobs > 4 )) && jobs=4
+          ram_jobs=$(awk '/^MemTotal:/ {print int($2 / 2200000)}' /proc/meminfo)
+          (( jobs > ram_jobs )) && jobs=$ram_jobs
+          (( jobs < 1 )) && jobs=1
+          make -j"$jobs" || make -j1
+
+      - name: Build rescue / transit image
+        run: |
+          set -euo pipefail
+          G100_VARIANT=464m ./tools/g100s-17n3/build-rescue-itb.sh
+
+      - name: Collect artifacts
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/custom-out"
+          mkdir -p "$out"
+          target="bin/targets/zte/zx279133"
+          # sysupgrade / factory / initramfs images for g100s
+          find "$target" -maxdepth 1 -type f \
+            \( -iname '*g100s-17n3*sysupgrade*' -o -iname '*g100s-17n3*factory*' \
+               -o -iname '*g100s-17n3*initramfs*' -o -iname '*transit-464m*' \) \
+            -exec cp -v {} "$out/" \;
+          # manifest / package list for reference
+          find "$target" -maxdepth 1 -type f \( -iname '*g100s-17n3*.manifest' -o -iname '*manifests*' \) \
+            -exec cp -v {} "$out/" \; 2>/dev/null || true
+          echo "=== collected ==="
+          ls -lh "$out"
+          test -n "$(ls -A "$out")" || { echo "::error::no artifacts collected"; exit 1; }
+          echo "ARTIFACT_DIR=$out" >> "$GITHUB_ENV"
+
+      - name: Upload custom firmware
+        uses: actions/upload-artifact@v4
+        with:
+          name: istoreos-g100s-17n3-custom
+          path: ${{ runner.temp }}/custom-out/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 30
